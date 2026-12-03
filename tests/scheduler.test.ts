@@ -2610,3 +2610,51 @@ describe('Scheduler updateJob', () => {
     expect(ids).toContain(minted)
   })
 })
+
+//* Root Retention ==============================
+
+describe('unregistered roots', () => {
+  beforeEach(() => {
+    Scheduler.reset()
+  })
+
+  afterEach(() => {
+    Scheduler.reset()
+  })
+
+  it('does not keep the last root in the cached execution order', () => {
+    const scheduler = Scheduler.get()
+    scheduler.frameloop = 'never'
+
+    const state = { marker: 'root-state' }
+    const unregister = scheduler.registerRoot('only-root', { getState: () => state })
+
+    // Build the cached order, as a frame would.
+    scheduler.step(0)
+    const cached = () => (scheduler as any).sortedRoots as Array<{ id: string }>
+    expect(cached().map((root) => root.id)).toEqual(['only-root'])
+
+    // Removing the last root stops the loop, so no later frame rebuilds the cache.
+    unregister()
+
+    expect(cached()).toEqual([])
+    expect(scheduler.getRootIds()).toEqual([])
+  })
+
+  it('drops an unregistered root from the cache while other roots remain', () => {
+    const scheduler = Scheduler.get()
+    scheduler.frameloop = 'never'
+
+    const unregisterA = scheduler.registerRoot('a', { getState: () => ({}) })
+    const unregisterB = scheduler.registerRoot('b', { getState: () => ({}) })
+    scheduler.step(0)
+
+    unregisterA()
+
+    const cached = (scheduler as any).sortedRoots as Array<{ id: string }>
+    expect(cached.some((root) => root.id === 'a')).toBe(false)
+    expect(scheduler.getRootIds()).toEqual(['b'])
+
+    unregisterB()
+  })
+})

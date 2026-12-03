@@ -354,6 +354,11 @@ export class Scheduler {
 
     this.roots.delete(id)
     this.rootsNeedSort = true
+    // Drop the cached order now instead of at the next frame: once the last root
+    // is gone the loop stops, so that frame may never come and the stale array
+    // would keep this root (and everything its getState closes over) alive.
+    // Replaced, not mutated — an in-flight frame keeps iterating its snapshot.
+    this.sortedRoots = []
 
     // Last root stops the loop and clears error handler.
     // Uses stopLoop() rather than stop(): teardown must not latch the paused
