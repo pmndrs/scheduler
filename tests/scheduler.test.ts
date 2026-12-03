@@ -1,6 +1,5 @@
 import { Scheduler } from '../src/core/scheduler'
 import { PhaseGraph } from '../src/core/phaseGraph'
-import { rebuildSortedJobs } from '../src/core/sorter'
 import { shouldRun } from '../src/core/rateLimiter'
 import type { Job } from '../src/types'
 
@@ -158,84 +157,65 @@ describe('PhaseGraph', () => {
 
 //* Sorter Tests ==============================
 
-describe('rebuildSortedJobs', () => {
-  const createJob = (overrides: Partial<Job>): Job => ({
-    id: 'test-job',
-    callback: vi.fn(),
-    phase: 'update',
-    before: new Set(),
-    after: new Set(),
-    priority: 0,
-    index: 0,
-    drop: true,
-    enabled: true,
-    ...overrides,
-  })
+describe('job ordering', () => {
+  // Runs one frame and returns the ids of the jobs that ran, in order.
+  const order = (register: (scheduler: Scheduler, push: (id: string) => () => void) => void): string[] => {
+    Scheduler.reset()
+    const scheduler = Scheduler.get()
+    scheduler.frameloop = 'never'
+    const ran: string[] = []
+    register(scheduler, (id) => () => ran.push(id))
+    scheduler.step(0)
+    Scheduler.reset()
+    return ran
+  }
 
   it('sorts jobs by phase order', () => {
-    const graph = new PhaseGraph()
-    const jobs = new Map<string, Job>([
-      ['job-render', createJob({ id: 'job-render', phase: 'render', index: 0 })],
-      ['job-physics', createJob({ id: 'job-physics', phase: 'physics', index: 1 })],
-      ['job-update', createJob({ id: 'job-update', phase: 'update', index: 2 })],
-    ])
+    const ran = order((scheduler, push) => {
+      scheduler.register(push('job-render'), { id: 'job-render', phase: 'render' })
+      scheduler.register(push('job-physics'), { id: 'job-physics', phase: 'start' })
+      scheduler.register(push('job-update'), { id: 'job-update', phase: 'update' })
+    })
 
-    const sorted = rebuildSortedJobs(jobs, graph)
-
-    expect(sorted.map((j) => j.id)).toEqual(['job-physics', 'job-update', 'job-render'])
+    expect(ran).toEqual(['job-physics', 'job-update', 'job-render'])
   })
 
   it('sorts jobs by priority within phase (higher first)', () => {
-    const graph = new PhaseGraph()
-    const jobs = new Map<string, Job>([
-      ['job-low', createJob({ id: 'job-low', phase: 'update', priority: 1, index: 0 })],
-      ['job-high', createJob({ id: 'job-high', phase: 'update', priority: 10, index: 1 })],
-      ['job-mid', createJob({ id: 'job-mid', phase: 'update', priority: 5, index: 2 })],
-    ])
+    const ran = order((scheduler, push) => {
+      scheduler.register(push('job-low'), { id: 'job-low', priority: 1 })
+      scheduler.register(push('job-high'), { id: 'job-high', priority: 10 })
+      scheduler.register(push('job-mid'), { id: 'job-mid', priority: 5 })
+    })
 
-    const sorted = rebuildSortedJobs(jobs, graph)
-
-    expect(sorted.map((j) => j.id)).toEqual(['job-high', 'job-mid', 'job-low'])
+    expect(ran).toEqual(['job-high', 'job-mid', 'job-low'])
   })
 
-  it('uses index for tie-breaking when priorities equal', () => {
-    const graph = new PhaseGraph()
-    const jobs = new Map<string, Job>([
-      ['job-c', createJob({ id: 'job-c', phase: 'update', priority: 5, index: 2 })],
-      ['job-a', createJob({ id: 'job-a', phase: 'update', priority: 5, index: 0 })],
-      ['job-b', createJob({ id: 'job-b', phase: 'update', priority: 5, index: 1 })],
-    ])
+  it('uses registration order for tie-breaking when priorities equal', () => {
+    const ran = order((scheduler, push) => {
+      scheduler.register(push('job-a'), { id: 'job-a', priority: 5 })
+      scheduler.register(push('job-b'), { id: 'job-b', priority: 5 })
+      scheduler.register(push('job-c'), { id: 'job-c', priority: 5 })
+    })
 
-    const sorted = rebuildSortedJobs(jobs, graph)
-
-    expect(sorted.map((j) => j.id)).toEqual(['job-a', 'job-b', 'job-c'])
+    expect(ran).toEqual(['job-a', 'job-b', 'job-c'])
   })
 
-  it('excludes disabled jobs', () => {
-    const graph = new PhaseGraph()
-    const jobs = new Map<string, Job>([
-      ['job-enabled', createJob({ id: 'job-enabled', enabled: true, index: 0 })],
-      ['job-disabled', createJob({ id: 'job-disabled', enabled: false, index: 1 })],
-    ])
+  it('skips disabled jobs', () => {
+    const ran = order((scheduler, push) => {
+      scheduler.register(push('job-enabled'), { id: 'job-enabled' })
+      scheduler.register(push('job-disabled'), { id: 'job-disabled', enabled: false })
+    })
 
-    const sorted = rebuildSortedJobs(jobs, graph)
-
-    expect(sorted.map((j) => j.id)).toEqual(['job-enabled'])
+    expect(ran).toEqual(['job-enabled'])
   })
 
-  it('handles cross-job constraints with topological sort', () => {
-    const graph = new PhaseGraph()
-    const jobs = new Map<string, Job>([
-      ['job-a', createJob({ id: 'job-a', phase: 'update', after: new Set(['job-b']), index: 0 })],
-      ['job-b', createJob({ id: 'job-b', phase: 'update', index: 1 })],
-    ])
+  it('orders jobs by their constraints within a phase', () => {
+    const ran = order((scheduler, push) => {
+      scheduler.register(push('job-a'), { id: 'job-a', phase: 'update', after: 'job-b' })
+      scheduler.register(push('job-b'), { id: 'job-b', phase: 'update' })
+    })
 
-    const sorted = rebuildSortedJobs(jobs, graph)
-
-    // job-b should come before job-a due to constraint
-    const idxA = sorted.findIndex((j) => j.id === 'job-a')
-    const idxB = sorted.findIndex((j) => j.id === 'job-b')
-    expect(idxB).toBeLessThan(idxA)
+    expect(ran).toEqual(['job-b', 'job-a'])
   })
 })
 
@@ -2034,7 +2014,7 @@ describe('Scheduler root ordering', () => {
     expect(calls).toEqual(['overlay', 'main', 'overlay'])
   })
 
-  it('warns on dependency cycles and runs every root deterministically', () => {
+  it('refuses the root that closes a dependency cycle and runs the rest', () => {
     const raf = createRafController()
     const scheduler = Scheduler.get()
     const calls: string[] = []
@@ -2047,26 +2027,27 @@ describe('Scheduler root ordering', () => {
 
     raf.flush(1000)
 
-    expect(calls).toEqual(['first', 'second'])
-    expect(warn).toHaveBeenCalledWith('[Scheduler] Circular dependency detected in root constraints')
+    // The root that closes the cycle is refused, so no order nobody declared runs.
+    expect(calls).toEqual(['first'])
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Unit second would close a cycle'))
 
     warn.mockRestore()
   })
 
-  it('preserves valid edges entering and leaving a dependency cycle', () => {
+  it('solves the other roots as if the refused root never registered', () => {
     createRafController()
     const scheduler = Scheduler.get()
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
 
-    // Numeric preference puts downstream first, but its edge from second remains
-    // valid even though first and second must fall back within their cycle.
+    // Second closes the cycle and is refused. Downstream's constraint on it then
+    // names nothing, so numeric order puts downstream first.
     scheduler.registerRoot('downstream', { order: -10, after: 'second' })
     scheduler.registerRoot('first', { after: 'second' })
     scheduler.registerRoot('second', { after: 'first' })
     scheduler.registerRoot('upstream', { order: 10, before: 'first' })
 
-    expect(scheduler.getRootIds()).toEqual(['upstream', 'first', 'second', 'downstream'])
-    expect(warn).toHaveBeenCalledWith('[Scheduler] Circular dependency detected in root constraints')
+    expect(scheduler.getRootIds()).toEqual(['downstream', 'upstream', 'first'])
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Unit second would close a cycle'))
 
     warn.mockRestore()
   })
@@ -2469,7 +2450,7 @@ describe('Scheduler cross-phase constraint warnings', () => {
     Scheduler.reset()
   })
 
-  it('warns once when an explicit phase contradicts an after: job-id constraint', () => {
+  it('refuses a job whose constraint contradicts the phase order', () => {
     const scheduler = Scheduler.get()
     scheduler.frameloop = 'never'
     const order: string[] = []
@@ -2480,10 +2461,11 @@ describe('Scheduler cross-phase constraint warnings', () => {
     scheduler.step(0)
     scheduler.step(16)
 
+    // Update runs before render, so follow cannot run after camera. It closes a
+    // cycle, and is refused rather than run in an order nobody declared.
     expect(warn).toHaveBeenCalledTimes(1)
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Job "follow" asks to run after "camera"'))
-    // The explicit phase wins: update still runs before render.
-    expect(order.slice(0, 2)).toEqual(['follow', 'camera'])
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Unit follow would close a cycle'))
+    expect(order).toEqual(['camera', 'camera'])
   })
 
   it('does not warn when phase order already satisfies a cross-phase constraint', () => {
@@ -2498,36 +2480,39 @@ describe('Scheduler cross-phase constraint warnings', () => {
     expect(warn).not.toHaveBeenCalled()
   })
 
-  it('warns when an explicit phase contradicts a before: phase-name constraint', () => {
+  it('refuses a job that asks to run before a phase that runs earlier than its own', () => {
     const scheduler = Scheduler.get()
     scheduler.frameloop = 'never'
+    const order: string[] = []
 
-    scheduler.register(() => {}, { id: 'late', phase: 'render', before: 'update' })
+    scheduler.register(() => order.push('late'), { id: 'late', phase: 'render', before: 'update' })
 
     scheduler.step(0)
     expect(warn).toHaveBeenCalledTimes(1)
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('a phase that runs earlier'))
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Unit late would close a cycle'))
+    expect(order).toEqual([])
   })
 
-  it('re-warns only after the constraints change again', () => {
+  it('runs a refused job once its constraints stop contradicting the phase order', () => {
     const scheduler = Scheduler.get()
     scheduler.frameloop = 'never'
+    const order: string[] = []
 
-    scheduler.register(() => {}, { id: 'camera', phase: 'render' })
-    scheduler.register(() => {}, { id: 'follow', phase: 'update', after: 'camera' })
+    scheduler.register(() => order.push('camera'), { id: 'camera', phase: 'render' })
+    scheduler.register(() => order.push('follow'), { id: 'follow', phase: 'update', after: 'camera' })
 
     scheduler.step(0)
-    scheduler.updateJob('follow', { priority: 5 }) // no placement change
-    scheduler.step(16)
-    expect(warn).toHaveBeenCalledTimes(1)
+    expect(order).toEqual(['camera'])
 
+    order.length = 0
     scheduler.updateJob('follow', { phase: 'render' }) // now satisfiable
-    scheduler.step(32)
-    expect(warn).toHaveBeenCalledTimes(1)
+    scheduler.step(16)
+    expect(order).toEqual(['camera', 'follow'])
 
+    order.length = 0
     scheduler.updateJob('follow', { phase: 'input' }) // contradicts again
-    scheduler.step(48)
-    expect(warn).toHaveBeenCalledTimes(2)
+    scheduler.step(32)
+    expect(order).toEqual(['camera'])
   })
 
   it('ignores targets that are neither a phase nor a job in this root', () => {

@@ -279,8 +279,6 @@ export interface Job {
   enabled: boolean
   /** Internal flag: system jobs (like a default render) don't block user takeover */
   system?: boolean
-  /** Whether an unsatisfiable cross-phase constraint has already been reported for this job */
-  constraintWarned?: boolean
 }
 
 /**
@@ -311,15 +309,6 @@ export interface FixedClock {
   pending: number
   /** `accumulator / timestep` after this frame's advance, in [0, 1) */
   overstep: number
-}
-
-/**
- * The jobs of one phase, in execution order.
- * @internal
- */
-export interface PhaseBucket {
-  phase: string
-  jobs: Job[]
 }
 
 /**
@@ -373,9 +362,7 @@ export interface RootEntry {
   onError?: (error: Error) => void
   /** Map of job IDs to Job objects */
   jobs: Map<string, Job>
-  /** Cached jobs grouped by phase, in execution order */
-  sortedBuckets: PhaseBucket[]
-  /** Whether sortedBuckets needs rebuilding */
+  /** Whether the root's jobs changed since directed last saw their placement */
   needsRebuild: boolean
   /** Frame policy for this root */
   frameloop: Frameloop

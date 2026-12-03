@@ -7,6 +7,10 @@ settings:
 importers:
 
   .:
+    dependencies:
+      '@directed/core':
+        specifier: link:../directed/packages/core
+        version: link:../directed/packages/core
     devDependencies:
       '@eslint/js':
         specifier: ^9.39.2

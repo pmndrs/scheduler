@@ -16,13 +16,10 @@ import type {
   RootEntry,
   GlobalJob,
   FrameLoopState,
-  FixedClock,
-  PhaseBucket,
   PhaseTimestepOptions,
 } from '../types'
+import { Scheduler as Directed, repeat, when, type Policy, type Runnable } from '@directed/core'
 import { PhaseGraph } from './phaseGraph'
-import { rebuildPhaseBuckets } from './sorter'
-import { rebuildSortedRoots } from './rootSorter'
 import { shouldRun, resetJobTiming } from './rateLimiter'
 
 //* Frame Driver ==============================
@@ -55,6 +52,67 @@ function cancelFrame(handle: number): void {
  * changes how much time is subtracted, so it cannot drift the simulation clock.
  */
 const TIMESTEP_EPSILON = 1e-9
+
+//* Directed Core ==============================
+// Ordering and dispatch run on directed. Every root is a directed scheduler,
+// its phases are stages of it, and the roots are units of one more scheduler
+// that orders them. Timing, clocks, demand and the driver stay here: directed
+// orders the work and runs it, this file decides when.
+
+/** What the root order runs with on each frame. Reused, so a frame allocates none. */
+interface FrameContext {
+  timestamp: number
+  driverDelta: number
+  /** Identifies the frame, so a root can tell whether it was selected for it. */
+  token: number
+}
+
+/** One root as directed holds it. */
+interface World {
+  scheduler: Directed<FrameNextState>
+  phases: Map<string, Phase>
+  /** The phase graph version these phases were last synced to. */
+  version: number
+  /** Ticks this root, as a unit of the root order. */
+  tick: Runnable<FrameContext>
+  /** Runs the tick only on frames that selected this root. */
+  gate: Policy<FrameContext>
+  /** The frame token this root was last selected for. */
+  selected: number
+  /** Jobs whose placement needs handing to directed again. */
+  dirty: Set<Job>
+  /** Jobs whose constraints name each id, so they can be placed again when it appears or goes. */
+  waiting: Map<string, Set<Job>>
+}
+
+/** One phase of one root, a stage of the root's scheduler. */
+interface Phase {
+  after?: string
+  before?: string
+  /** Whether it currently runs once per owed substep. */
+  fixed: boolean
+  /** Repeats the phase once per owed substep, while fixed. */
+  substeps: Policy<FrameNextState>
+  /** The state every job of a substep receives, reused across substeps. */
+  substep: FrameNextState
+  /** Advances the substep clock and state at the start of every substep, while fixed. */
+  advance: Runnable<FrameNextState>
+}
+
+/** One job as directed holds it, and the placement last handed to directed. */
+interface JobUnit {
+  run: Runnable<FrameNextState>
+  /** Whether the job's phase is fixed. Kept here so a frame reads no map. */
+  fixed: boolean
+  /** The substep state of the job's phase, while that phase is fixed. */
+  substep: FrameNextState | undefined
+  priority: number
+  before: string[]
+  after: string[]
+}
+
+/** Runs before every job of its phase. Directed priorities are 32 bit integers. */
+const FIRST = 2147483647
 
 /**
  * Global Singleton Scheduler - manages the frame loop and job execution for ALL roots.
@@ -134,7 +192,12 @@ export class Scheduler {
 
   private nextRootIndex: number = 0
   private nextRootSequence: number = 0
-  private sortedRoots: RootEntry[] = []
+  /** Orders the roots. A unit per root, priority from `order`. */
+  private rootOrder = new Directed<FrameContext>()
+  private frame: FrameContext = { timestamp: 0, driverDelta: 0, token: 0 }
+  private worlds: Map<RootEntry, World> = new Map()
+  private tickRoots: Map<Runnable<FrameContext>, RootEntry> = new Map()
+  private jobUnits: WeakMap<Job, JobUnit> = new WeakMap()
   private rootsNeedSort: boolean = true
   private globalBeforeJobs: Map<string, GlobalJob> = new Map()
   private globalAfterJobs: Map<string, GlobalJob> = new Map()
@@ -249,7 +312,6 @@ export class Scheduler {
       getState: options.getState ?? (() => ({})),
       onError: options.onError,
       jobs: new Map(),
-      sortedBuckets: [],
       needsRebuild: false,
       frameloop: options.frameloop ?? this._frameloop,
       pendingFrames: 0,
@@ -272,6 +334,7 @@ export class Scheduler {
     }
 
     this.roots.set(id, entry)
+    this.createWorld(entry)
     this.rootsNeedSort = true
 
     // Notify waiters on first root
@@ -318,6 +381,7 @@ export class Scheduler {
       }
       hostRoot.jobs.set(jobId, job)
       this.jobRoots.set(jobId, hostRoot)
+      this.attachJob(hostRoot, job)
     }
     if (ambient.jobs.size > 0) {
       hostRoot.needsRebuild = true
@@ -353,6 +417,10 @@ export class Scheduler {
     }
 
     this.roots.delete(id)
+    const world = this.worlds.get(root)!
+    this.rootOrder.remove(world.tick)
+    this.tickRoots.delete(world.tick)
+    this.worlds.delete(root)
     this.rootsNeedSort = true
 
     // Last root stops the loop and clears error handler.
@@ -652,8 +720,10 @@ export class Scheduler {
     this.warnIfThrottledInFixedPhase(job)
 
     // Handle duplicate IDs (last wins)
-    if (root.jobs.has(id)) {
+    const replaced = root.jobs.get(id)
+    if (replaced) {
       console.warn(`[useFrame] Job with id "${id}" already exists, replacing`)
+      this.detachJob(root, replaced)
     } else if (this.jobRoots.has(id)) {
       // Ids are looked up globally (updateJob, pauseJob, getJobRootId), so the
       // same id on two roots makes every id-based call ambiguous.
@@ -665,6 +735,7 @@ export class Scheduler {
 
     root.jobs.set(id, job)
     this.jobRoots.set(id, root)
+    this.attachJob(root, job)
     root.needsRebuild = true
 
     // Remove this exact job, wherever it lives by then. The owning root can
@@ -699,6 +770,7 @@ export class Scheduler {
     if (!root || root.jobs.get(job.id) !== job) return
 
     root.jobs.delete(job.id)
+    this.detachJob(root, job)
     root.needsRebuild = true
     this.jobStateListeners.delete(job.id)
     this.jobRoots.delete(job.id)
@@ -733,10 +805,13 @@ export class Scheduler {
     // caller (useFrame) reset a field to its default by passing undefined.
     let needsRebuild = false
 
+    const world = this.worlds.get(root)!
+
     if ('priority' in options) {
       const priority = options.priority ?? 0
       if (priority !== job.priority) {
         job.priority = priority
+        world.dirty.add(job)
         needsRebuild = true // sort order depends on it
       }
     }
@@ -754,13 +829,19 @@ export class Scheduler {
 
     // Placement: phase, or constraints that may derive one
     if ('phase' in options || 'before' in options || 'after' in options) {
+      this.unwatch(world, job)
       if ('before' in options) job.before = this.normalizeConstraints(options.before)
       if ('after' in options) job.after = this.normalizeConstraints(options.after)
+      this.watch(world, job)
+      world.dirty.add(job)
       if ('phase' in options) {
-        job.phase = options.phase ?? this.resolveConstraintPhase([...job.before], [...job.after])
+        const phase = options.phase ?? this.resolveConstraintPhase([...job.before], [...job.after])
+        if (phase !== job.phase) {
+          this.detachJob(root, job)
+          job.phase = phase
+          this.attachJob(root, job)
+        }
       }
-      // New placement, new chance to contradict the phase order: report it again.
-      job.constraintWarned = false
       needsRebuild = true
     }
 
@@ -972,17 +1053,33 @@ export class Scheduler {
   }
 
   /**
-   * Roots in execution order, sorted lazily and cached until roots or their
-   * ordering constraints change — never per frame.
-   * @returns {RootEntry[]} Roots in the order they should run
+   * Hand each root's order and constraints to the root order. Constraints name
+   * roots, and only those that exist are passed, so one naming a root that has
+   * not registered yet stays dormant and silent until it does. Directed solves
+   * lazily, so this costs nothing per frame unless something changed.
+   * @returns {void}
    * @private
    */
-  private getExecutionRoots(): RootEntry[] {
-    if (this.rootsNeedSort) {
-      this.sortedRoots = rebuildSortedRoots(this.roots.values())
-      this.rootsNeedSort = false
+  private syncRootOrder(): void {
+    if (!this.rootsNeedSort) return
+    this.rootsNeedSort = false
+
+    for (const root of this.roots.values()) {
+      const world = this.worlds.get(root)!
+      this.rootOrder.update(world.tick, {
+        id: root.id,
+        priority: -root.order,
+        before: this.existingRoots(root.before, root.id),
+        after: this.existingRoots(root.after, root.id),
+        policy: world.gate,
+      })
     }
-    return this.sortedRoots
+  }
+
+  private existingRoots(ids: Set<string>, self: string): string[] {
+    const result: string[] = []
+    for (const id of ids) if (id !== self && this.roots.has(id)) result.push(id)
+    return result
   }
 
   /**
@@ -1198,15 +1295,13 @@ export class Scheduler {
     advanceDriver: boolean = true,
   ): void {
     // Snapshot root eligibility at the frame boundary so callback invalidations
-    // cannot make later roots run in the same frame based on registration order.
-    // getExecutionRoots() returns a cached array that is replaced, never mutated,
-    // when roots change — so an in-flight frame keeps iterating its own snapshot.
-    const frameRoots =
-      execution === 'automatic'
-        ? this.collectAutomaticRoots()
-        : execution === 'all'
-          ? this.getExecutionRoots()
-          : execution
+    // cannot make later roots run in the same frame. Each selected root is
+    // stamped with this frame's token, and the root order is an immutable
+    // schedule, so an in-flight frame keeps running its own snapshot.
+    const token = ++this.frame.token
+    if (execution === 'automatic') this.selectAutomaticRoots(token)
+    else if (execution === 'all') for (const root of this.roots.values()) this.worlds.get(root)!.selected = token
+    const frameRoots = Array.isArray(execution) ? execution : []
 
     let driverDelta: number
 
@@ -1234,11 +1329,18 @@ export class Scheduler {
     // 1. Run globalBefore jobs (addEffect)
     this.runGlobalJobs(this.globalBeforeJobs, timestamp)
 
-    // 2. For each root, run its jobs
-    for (const root of frameRoots) {
-      // A preceding callback may have removed a root after the frame snapshot.
-      if (this.roots.get(root.id) !== root) continue
-      this.tickRoot(root, timestamp, driverDelta)
+    // 2. Run the selected roots in root order
+    if (Array.isArray(execution)) {
+      for (const root of frameRoots) {
+        // A preceding callback may have removed a root after the frame snapshot.
+        if (this.roots.get(root.id) !== root) continue
+        this.tickRoot(root, timestamp, driverDelta)
+      }
+    } else {
+      this.syncRootOrder()
+      this.frame.timestamp = timestamp
+      this.frame.driverDelta = driverDelta
+      this.rootOrder.run(this.frame)
     }
 
     // 3. Run globalAfter jobs (addAfterEffect)
@@ -1274,11 +1376,8 @@ export class Scheduler {
    * @private
    */
   private tickRoot(root: RootEntry, timestamp: number, driverDelta: number): void {
-    // Rebuild if needed
-    if (root.needsRebuild) {
-      root.sortedBuckets = rebuildPhaseBuckets(root.jobs, this.phaseGraph)
-      root.needsRebuild = false
-    }
+    const world = this.worlds.get(root)!
+    if (root.needsRebuild || world.version !== this.phaseGraph.version) this.syncWorld(root, world)
 
     const delta = this.computeRootDelta(root, timestamp, driverDelta)
     root.lastTickTime = timestamp
@@ -1303,41 +1402,9 @@ export class Scheduler {
       overstep,
     } as FrameNextState
 
-    // Dispatch phase by phase: a fixed phase repeats as a unit, in job order
-    for (const bucket of root.sortedBuckets) {
-      const timestep = this.phaseGraph.getPhase(bucket.phase)?.timestep
-      if (timestep !== undefined) {
-        this.runFixedBucket(root, bucket, timestep, frameState)
-        continue
-      }
-
-      for (const job of bucket.jobs) {
-        if (!shouldRun(job, timestamp)) continue
-
-        let jobDelta = delta
-        let jobState = frameState
-
-        if (job.fps) {
-          // A throttled job skips frames, so the root delta understates how much
-          // time passed for it — an fps:30 job in a 60fps root would be told 16ms
-          // every 33ms and run at half speed. Differencing the root's accumulated
-          // time gives the real interval, and inherits the root's sleep cap for
-          // free. Only throttled jobs need this: an unthrottled job runs on every
-          // root tick, so its interval IS the root delta — and differencing it
-          // would reintroduce float rounding, making `jobDelta !== delta` on most
-          // frames and forcing a fresh state copy per job per frame.
-          if (job.lastRunElapsed !== undefined) jobDelta = root.accumulatedTime - job.lastRunElapsed
-          job.lastRunElapsed = root.accumulatedTime
-          if (jobDelta !== delta) jobState = { ...frameState, delta: jobDelta } as FrameNextState
-        }
-
-        try {
-          job.callback(jobState, jobDelta)
-        } catch (error) {
-          this.reportJobError(root, job.id, error)
-        }
-      }
-    }
+    // Directed runs the phases in order, repeating a fixed phase once per owed
+    // substep, and each job behind its own policies.
+    world.scheduler.run(frameState)
   }
 
   /**
@@ -1371,42 +1438,6 @@ export class Scheduler {
 
     clock.pending = pending
     clock.overstep = Math.min(0.999999, Math.max(0, clock.accumulator / timestep))
-  }
-
-  /**
-   * Run one fixed phase for this tick: the whole bucket once per owed substep,
-   * in job order, each job told `delta === timestep` and the phase's simulated
-   * time as `elapsed`. Dependent jobs interleave per substep (A B, A B), the
-   * way engine FixedUpdate schedules do.
-   * @param {RootEntry} root - The owning root, for its clock and error dispatch
-   * @param {PhaseBucket} bucket - The phase's jobs in order
-   * @param {number} timestep - Seconds per substep
-   * @param {FrameNextState} frameState - The root's frame state for this tick
-   * @returns {void}
-   * @private
-   */
-  private runFixedBucket(root: RootEntry, bucket: PhaseBucket, timestep: number, frameState: FrameNextState): void {
-    const clock = root.clocks.get(bucket.phase)
-    if (!clock || clock.pending === 0) return
-
-    // One state object for every substep; only `elapsed` moves between them.
-    const substepState = { ...frameState, delta: timestep } as FrameNextState
-
-    for (let i = 0; i < clock.pending; i++) {
-      clock.substeps++
-      substepState.elapsed = clock.substeps * timestep
-
-      for (const job of bucket.jobs) {
-        // fps has no meaning inside a fixed clock (warned at registration); only
-        // `enabled` gates a substep.
-        if (!job.enabled) continue
-        try {
-          job.callback(substepState, timestep)
-        } catch (error) {
-          this.reportJobError(root, job.id, error)
-        }
-      }
-    }
   }
 
   /**
@@ -1493,20 +1524,17 @@ export class Scheduler {
   }
 
   /**
-   * Snapshot roots eligible for the next automatic frame and consume demand tokens.
-   * @returns {RootEntry[]} Roots that should execute in resolved root order
+   * Select the roots eligible for an automatic frame and consume demand tokens.
+   * @param {number} token - The frame being selected for
+   * @returns {void}
    * @private
    */
-  private collectAutomaticRoots(): RootEntry[] {
-    const frameRoots: RootEntry[] = []
-
-    for (const root of this.getExecutionRoots()) {
+  private selectAutomaticRoots(token: number): void {
+    for (const root of this.roots.values()) {
       if (!this.shouldTickRoot(root)) continue
       if (root.frameloop === 'demand') root.pendingFrames--
-      frameRoots.push(root)
+      this.worlds.get(root)!.selected = token
     }
-
-    return frameRoots
   }
 
   /**
@@ -1532,6 +1560,299 @@ export class Scheduler {
     if (this.paused) return
     if (this.forceRunning || this.hasAutomaticWork()) this.startLoop()
     else this.stopLoop()
+  }
+
+  //* Directed Wiring ================================
+
+  /**
+   * Give a new root its directed scheduler and a unit in the root order. The
+   * unit runs only on frames that selected the root, and only while the root
+   * is still registered, so a root removed mid-frame does not run again.
+   * @param {RootEntry} root - The root just registered
+   * @returns {void}
+   * @private
+   */
+  private createWorld(root: RootEntry): void {
+    const world: World = {
+      scheduler: new Directed<FrameNextState>(),
+      phases: new Map(),
+      version: -1,
+      tick: (frame) => this.tickRoot(root, frame.timestamp, frame.driverDelta),
+      gate: when<FrameContext>(() => world.selected === this.frame.token && this.roots.get(root.id) === root),
+      selected: 0,
+      dirty: new Set(),
+      waiting: new Map(),
+    }
+
+    this.worlds.set(root, world)
+    this.tickRoots.set(world.tick, root)
+    this.rootOrder.add(world.tick, { id: root.id, priority: -root.order, policy: world.gate })
+    this.syncPhases(root, world)
+  }
+
+  /**
+   * Bring a root up to date before it runs: its phases, then the placement of
+   * any job that changed.
+   * @param {RootEntry} root - The root about to tick
+   * @param {World} world - Its directed scheduler
+   * @returns {void}
+   * @private
+   */
+  private syncWorld(root: RootEntry, world: World): void {
+    this.syncPhases(root, world)
+    if (!root.needsRebuild) return
+    root.needsRebuild = false
+
+    // Only jobs that changed, or that name something that came or went.
+    for (const job of world.dirty) {
+      if (root.jobs.get(job.id) === job) this.placeJob(world, root, job)
+    }
+    world.dirty.clear()
+  }
+
+  /**
+   * Add the phases the graph gained to a root, in graph order, and match each
+   * phase to its timestep. A new phase goes between the nearest phases the root
+   * already has, so phases always run in graph order.
+   * @param {RootEntry} root - The root to update
+   * @param {World} world - Its directed scheduler
+   * @returns {void}
+   * @private
+   */
+  private syncPhases(root: RootEntry, world: World): void {
+    if (world.version === this.phaseGraph.version) return
+    const names = this.phaseGraph.getOrderedPhases()
+    let previous: string | undefined
+
+    for (let i = 0; i < names.length; i++) {
+      if (!world.phases.has(names[i])) {
+        let next: string | undefined
+        for (let j = i + 1; j < names.length && next === undefined; j++) {
+          if (world.phases.has(names[j])) next = names[j]
+        }
+        this.addPhaseStage(root, world, names[i], previous, next)
+        this.wake(root, world, names[i])
+      }
+      previous = names[i]
+    }
+
+    for (const [name, phase] of world.phases) this.syncFixed(root, world, name, phase)
+    world.version = this.phaseGraph.version
+  }
+
+  /**
+   * The phase a job runs in. A phase the graph does not know runs after every
+   * phase it does.
+   * @private
+   */
+  private phaseOf(root: RootEntry, world: World, name: string): Phase {
+    const phase = world.phases.get(name)
+    if (phase) return phase
+    const names = this.phaseGraph.getOrderedPhases()
+    const added = this.addPhaseStage(root, world, name, names[names.length - 1], undefined)
+    this.syncFixed(root, world, name, added)
+    return added
+  }
+
+  /**
+   * A phase is a stage of the root's scheduler, so its jobs run uninterrupted.
+   * While fixed it repeats as a block, once per owed substep, and its first job
+   * advances the substep clock and state.
+   * @private
+   */
+  private addPhaseStage(root: RootEntry, world: World, name: string, after?: string, before?: string): Phase {
+    const timestep = () => this.phaseGraph.getPhase(name)?.timestep ?? 0
+    const phase: Phase = {
+      after,
+      before,
+      fixed: false,
+      substeps: repeat(() => root.clocks.get(name)?.pending ?? 0),
+      substep: {} as FrameNextState,
+      advance: (frame) => {
+        const clock = root.clocks.get(name)
+        if (!clock) return
+        clock.substeps++
+        // One state object for every substep; only `elapsed` moves between them.
+        Object.assign(phase.substep, frame)
+        phase.substep.delta = timestep()
+        phase.substep.elapsed = clock.substeps * timestep()
+      },
+    }
+
+    world.phases.set(name, phase)
+    world.scheduler.createStage(name, { after, before })
+    return phase
+  }
+
+  /** Match a phase, and the jobs in it, to whether the graph gives it a fixed timestep. */
+  private syncFixed(root: RootEntry, world: World, name: string, phase: Phase): void {
+    const fixed = this.isFixed(name)
+    if (fixed === phase.fixed) return
+
+    phase.fixed = fixed
+    world.scheduler.updateStage(name, {
+      after: phase.after,
+      before: phase.before,
+      policy: fixed ? phase.substeps : undefined,
+    })
+    if (fixed) world.scheduler.add(phase.advance, { stage: name, priority: FIRST })
+    else world.scheduler.remove(phase.advance)
+
+    for (const job of root.jobs.values()) {
+      if (job.phase !== name) continue
+      const unit = this.jobUnits.get(job)!
+      unit.fixed = fixed
+      unit.substep = fixed ? phase.substep : undefined
+    }
+  }
+
+  private isFixed(phase: string): boolean {
+    return this.phaseGraph.getPhase(phase)?.timestep !== undefined
+  }
+
+  /**
+   * Add a job to its phase in a root. Its constraints are placed when the root
+   * next syncs, since they resolve against the other jobs of the root.
+   * @private
+   */
+  private attachJob(root: RootEntry, job: Job): void {
+    const world = this.worlds.get(root)!
+    this.syncPhases(root, world)
+
+    const phase = this.phaseOf(root, world, job.phase)
+    const unit = this.jobUnit(job)
+    unit.fixed = phase.fixed
+    unit.substep = phase.fixed ? phase.substep : undefined
+    unit.priority = job.priority
+    unit.before = []
+    unit.after = []
+
+    world.scheduler.add(unit.run, { id: job.id, stage: job.phase, priority: job.priority })
+    this.watch(world, job)
+    world.dirty.add(job)
+    this.wake(root, world, job.id)
+  }
+
+  private detachJob(root: RootEntry, job: Job): void {
+    const world = this.worlds.get(root)
+    const unit = this.jobUnits.get(job)
+    if (!world || !unit) return
+
+    world.scheduler.remove(unit.run)
+    this.unwatch(world, job)
+    world.dirty.delete(job)
+    this.wake(root, world, job.id)
+  }
+
+  /** Marks the jobs that name an id to be placed again, now that it came or went. */
+  private wake(root: RootEntry, world: World, id: string): void {
+    const waiting = world.waiting.get(id)
+    if (waiting === undefined) return
+
+    for (const job of waiting) world.dirty.add(job)
+    root.needsRebuild = true
+  }
+
+  private watch(world: World, job: Job): void {
+    for (const ids of [job.before, job.after]) {
+      for (const id of ids) {
+        let waiting = world.waiting.get(id)
+        if (waiting === undefined) world.waiting.set(id, (waiting = new Set()))
+        waiting.add(job)
+      }
+    }
+  }
+
+  private unwatch(world: World, job: Job): void {
+    for (const ids of [job.before, job.after]) {
+      for (const id of ids) world.waiting.get(id)?.delete(job)
+    }
+  }
+
+  /**
+   * A job as directed runs it. It applies `enabled` and `fps` with the throttle
+   * state the job keeps, and sends errors to the root that owns it. Made once,
+   * so it follows the job across roots.
+   *
+   * These are policies in spirit, but they live in the runnable. Every job runs
+   * every frame, and in a nested schedule each policy layer costs one more call
+   * per job that the engine cannot inline. Folded in, a job costs one call.
+   * @private
+   */
+  private jobUnit(job: Job): JobUnit {
+    const known = this.jobUnits.get(job)
+    if (known) return known
+
+    const unit: JobUnit = {
+      run: (state) => {
+        // fps has no meaning inside a fixed clock (warned at registration);
+        // only `enabled` gates a substep.
+        if (unit.fixed ? !job.enabled : !shouldRun(job, state.time)) return
+
+        try {
+          if (unit.substep !== undefined) {
+            job.callback(unit.substep, unit.substep.delta)
+            return
+          }
+
+          if (!job.fps) {
+            job.callback(state, state.delta)
+            return
+          }
+
+          // A throttled job skips frames, so the root delta understates how much
+          // time passed for it — an fps:30 job in a 60fps root would be told 16ms
+          // every 33ms and run at half speed. Differencing the root's accumulated
+          // time gives the real interval, and inherits the root's sleep cap for
+          // free. Only throttled jobs need this: an unthrottled job runs on every
+          // root tick, so its interval IS the root delta — and differencing it
+          // would reintroduce float rounding, making `jobDelta !== delta` on most
+          // frames and forcing a fresh state copy per job per frame.
+          let delta = state.delta
+          if (job.lastRunElapsed !== undefined) delta = state.elapsed - job.lastRunElapsed
+          job.lastRunElapsed = state.elapsed
+          job.callback(delta !== state.delta ? ({ ...state, delta } as FrameNextState) : state, delta)
+        } catch (error) {
+          const root = this.jobRoots.get(job.id)
+          if (root) this.reportJobError(root, job.id, error)
+        }
+      },
+      fixed: false,
+      substep: undefined,
+      priority: job.priority,
+      before: [],
+      after: [],
+    }
+
+    this.jobUnits.set(job, unit)
+    return unit
+  }
+
+  /**
+   * Hand directed a job's priority and constraints. A constraint naming a phase
+   * or a job of this root is real, wherever it is: phases run uninterrupted, so
+   * one naming another phase orders against that whole phase, and one the phase
+   * order contradicts is refused as a cycle. A constraint naming nothing yet is
+   * left out until that job registers, so it waits without warnings.
+   * @private
+   */
+  private placeJob(world: World, root: RootEntry, job: Job): void {
+    const unit = this.jobUnits.get(job)!
+    const before = this.knownTargets(world, root, job, job.before)
+    const after = this.knownTargets(world, root, job, job.after)
+
+    if (unit.priority === job.priority && sameIds(unit.before, before) && sameIds(unit.after, after)) return
+
+    unit.priority = job.priority
+    unit.before = before
+    unit.after = after
+    world.scheduler.update(unit.run, { id: job.id, stage: job.phase, priority: job.priority, before, after })
+  }
+
+  private knownTargets(world: World, root: RootEntry, job: Job, ids: Set<string>): string[] {
+    const result: string[] = []
+    for (const id of ids) if (id !== job.id && (world.phases.has(id) || root.jobs.has(id))) result.push(id)
+    return result
   }
 
   //* Debug & Inspection Methods ================================
@@ -1578,7 +1899,8 @@ export class Scheduler {
    * @returns {string[]} Array of root IDs
    */
   getRootIds(): string[] {
-    return this.getExecutionRoots().map((root) => root.id)
+    this.syncRootOrder()
+    return this.rootOrder.build().runnables.map((tick) => this.tickRoots.get(tick as Runnable<FrameContext>)!.id)
   }
 
   /**
@@ -1725,3 +2047,7 @@ export class Scheduler {
  * Creates one if it doesn't exist.
  */
 export const getScheduler = (): Scheduler => Scheduler.get()
+
+function sameIds(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((id, i) => id === b[i])
+}

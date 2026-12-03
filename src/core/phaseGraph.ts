@@ -43,6 +43,9 @@ export class PhaseGraph {
   /** Cached fixed phases in order (invalidated on changes) */
   private fixedPhasesCache: PhaseNode[] | null = null
 
+  /** Bumped on every change, so a consumer can tell when to resync. */
+  version = 0
+
   constructor() {
     this.initializeDefaultPhases()
   }
@@ -237,6 +240,7 @@ export class PhaseGraph {
   // Internal --------------------------------
 
   private invalidateCache(): void {
+    this.version++
     this.orderedNamesCache = null
     this.fixedPhasesCache = null
   }
