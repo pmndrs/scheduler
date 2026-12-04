@@ -1,5 +1,9 @@
 # Changelog
 
+//* Unreleased ==================================================================
+
+- Fixed: unregistering a root left it in the cached execution order until the next frame. After the last root unregistered the loop stopped, so that frame never came and the root (with everything its `getState` closes over) stayed reachable until another root registered. The cache is now dropped on unregister.
+
 //* 0.3.0 — 2026-10-05 =======================================================
 
 - Added fixed-timestep phases. A phase with a `timestep` runs its jobs once per whole timestep banked from the root's clock — several times in a slow frame, bounded by `maxSubsteps` (default 8, surplus dropped) — each time with `delta === timestep`, jobs interleaved per substep, and `state.elapsed` as the phase's simulated time. `addPhase` takes `timestep` / `maxSubsteps`; `setPhaseTimestep`, `getPhaseTimestep`, and `getOverstep` are new. `state.overstep` (new field on `FrameTimingState`, in `[0, 1)`) is the interpolation fraction for rendering between substeps. `fps` is ignored in a fixed phase with a warning. Spec: `docs/superpowers/specs/2026-09-26-fixed-timestep-design.md`.
