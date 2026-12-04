@@ -2,6 +2,8 @@
 
 //* Unreleased ==================================================================
 
+//* 0.3.1 — 2026-12-04 =======================================================
+
 - Fixed: unregistering a root left it in the cached execution order until the next frame. After the last root unregistered the loop stopped, so that frame never came and the root (with everything its `getState` closes over) stayed reachable until another root registered. The cache is now dropped on unregister.
 
 //* 0.3.0 — 2026-10-05 =======================================================
